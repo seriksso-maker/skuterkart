@@ -216,6 +216,7 @@ html,body{height:100dvh;overflow:hidden;overscroll-behavior:none;-webkit-text-si
   <div id="r-res"></div>
   <label><input type="checkbox" id="r-pref" checked> Foretrekk merkede løyper</label>
   <button class="btn" id="r-go">🧭 Finn korteste rute</button>
+  <button class="btn" id="r-nav">▶ Naviger til B fra min posisjon</button>
   <div id="r-out"></div>
 </aside>
 
@@ -742,6 +743,7 @@ function popupAt(ll, f) {
     h('button', { onclick: () => { openDlg(ll); pop.remove(); } }, '＋ Markør'),
     h('button', { onclick: () => { setPoint('from', ll); openRoute(); pop.remove(); } }, 'A Fra her'),
     h('button', { onclick: () => { setPoint('to', ll); openRoute(); pop.remove(); } }, 'B Til hit'),
+    h('button', { onclick: () => { pop.remove(); navigateTo('to', ll); } }, '▶ Naviger hit'),
     h('button', { onclick: () => { wx.style.display = 'block'; weather(ll, wx); } }, '☁ Vær'),
     h('button', { onclick: () => { navigator.clipboard?.writeText(`${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}`); } }, 'Kopier'),
     wx
@@ -844,7 +846,7 @@ const gpsEl = h('div', { class: 'gps' });
 const gpsMk = new maplibregl.Marker({ element: gpsEl });
 function onFix(p) {
   const { latitude: lat, longitude: lon, accuracy, speed } = p.coords;
-  lastFix = { lat, lon, speed };
+  lastFix = { lat, lon, speed, t: Date.now() };
   gpsMk.setLngLat([lon, lat]).addTo(map);
   setData('acc', { type: 'FeatureCollection', features: [circle(lon, lat, accuracy)] });
   if (following) map.easeTo({ center: [lon, lat], zoom: Math.max(map.getZoom(), 12), duration: 600 });
@@ -1206,12 +1208,12 @@ async function findRoute() {
   const bb = [lat0 - mg, lon0 - mg * 2, lat1 + mg, lon1 + mg * 2];
   if ((bb[2] - bb[0]) * (bb[3] - bb[1]) > 14) return outMsg('Ruta er for lang for én beregning. Del den i etapper (velg et mellompunkt).', true);
   outMsg('Laster løyper i området … (kan ta opptil et minutt)');
-  const key = 'r:' + bb.map(v => v.toFixed(2)).join(',');
+  const key = 'r2:' + bb.map(v => v.toFixed(2)).join(',');
   let data = await cacheGet(key);
   if (!data || Date.now() - data.t > TTL) {
     try {
       const b = bb.map(v => v.toFixed(4)).join(',');
-      const q = `[out:json][timeout:180];(way["snowmobile"~"^(yes|designated|permissive)$"](${b});way["piste:type"="snowmobile"](${b}););out tags geom;`;
+      const q = `[out:json][timeout:180];(way["snowmobile"~"^(yes|designated|permissive)$"](${b});way["piste:type"="snowmobile"](${b});(rel["route"="snowmobile"](${b});way(r);););out tags geom;`;
       const d = await ovp(q, 170000);
       data = { t: Date.now(), d }; cachePut(key, data);
     } catch (e) {
@@ -1294,6 +1296,23 @@ function navTick() {
   extra = parts.join(' · ');
 }
 $('#r-go').onclick = findRoute;
+function getFix() {
+  return new Promise((res, rej) => {
+    if (lastFix && Date.now() - (lastFix.t || 0) < 60000 && lastFix.t) return res({ lat: lastFix.lat, lng: lastFix.lon });
+    if (!navigator.geolocation) return rej(new Error('GPS støttes ikke'));
+    navigator.geolocation.getCurrentPosition(p => res({ lat: p.coords.latitude, lng: p.coords.longitude }), e => rej(e), { enableHighAccuracy: true, timeout: 20000 });
+  });
+}
+async function navigateTo(which, ll) {
+  if (ll) setPoint('to', ll, 'Mål');
+  if (!R.to) { openRoute(); return outMsg('Velg mål (B) først: skriv et sted, bruk ✛ eller trykk i kartet og velg «Naviger hit».', true); }
+  openRoute(); outMsg('Henter din posisjon …');
+  try { setPoint('from', await getFix(), 'Min posisjon'); } catch (e) { return outMsg('Fikk ikke GPS-posisjon: ' + ((e && e.message) || 'ukjent') + '. Slå på posisjon for nettleseren.', true); }
+  R.route = null;
+  await findRoute();
+  if (R.route) startNav();
+}
+$('#r-nav').onclick = () => navigateTo('to');
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
