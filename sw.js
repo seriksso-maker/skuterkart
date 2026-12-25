@@ -1,5 +1,6 @@
-const SHELL = 'sk-shell-v15';
+const SHELL = 'sk-shell-v16';
 const LIBS = 'sk-lib-v1';
+const DATA = 'sk-data-v1';
 const TILES = 'sk-tiles-v1';
 const SHELL_FILES = ['./', './index.html', './manifest.json'];
 const TILE_HOSTS = /(tile\.opentopomap\.org|tile\.openstreetmap\.org|elevation-tiles-prod|s3\.amazonaws\.com|server\.arcgisonline\.com|tiles\.opensnowmap\.org|tile-cyclosm\.openstreetmap\.fr|basemaps\.cartocdn\.com)/;
@@ -48,6 +49,18 @@ self.addEventListener('fetch', e => {
       const res = await fetch(req);
       if (res.ok) cache.put(req, res.clone());
       return res;
+    })());
+    return;
+  }
+
+  // Løypedata: vis lagret straks, hent ny versjon i bakgrunnen
+  if (url.origin === location.origin && url.pathname.includes('/data/')) {
+    e.respondWith((async () => {
+      const cache = await caches.open(DATA);
+      const hit = await cache.match(req);
+      const net = fetch(req, { cache: 'no-cache' }).then(async res => { if (res.ok) await cache.put(req, res.clone()); return res; });
+      if (hit) { e.waitUntil(net.catch(() => {})); return hit; }
+      return net.catch(() => new Response('', { status: 504 }));
     })());
     return;
   }

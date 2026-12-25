@@ -542,7 +542,7 @@ map.once('style.load', () => { // ikke vent på bakgrunnsflisene
     'line-color': ['match', ['get', 'sn'], 'designated', '#ff00d4', 'yes', '#ffe600', 'permissive', '#00e5ff', '#ff00d4'],
     'line-width': ['interpolate', ['linear'], ['zoom'], 6, 2.2, 10, 4, 14, 6.5] } });
 
-  map.addLayer({ id: 'poi-c', type: 'circle', source: 'pois', paint: {
+  map.addLayer({ id: 'poi-c', type: 'circle', source: 'pois', minzoom: 9, paint: {
     'circle-radius': ['interpolate', ['linear'], ['zoom'], 7, 4, 12, 8],
     'circle-color': ['match', ['get', 'kind'], 'hut', '#9b59ff', 'shelter', '#2ecc71', 'fuel', '#ff3b3b', '#cccccc'],
     'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
@@ -636,7 +636,7 @@ function flushTrails() {
 
 /* ---------- Overpass: løyper og steder, flisevis med cache ---------- */
 const OVP = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
-const TZ = 10, TTL = 7 * 864e5, MINZ = 10;
+const TZ = 10, TTL = 7 * 864e5, MINZ = 10, STMIN = 7;
 const doneT = new Set(), failT = new Map();
 let active = 0;
 
@@ -739,10 +739,50 @@ async function fetchArea(w, keys) {
     if (KIND.t.done.has(k) && KIND.p.done.has(k)) cacheDel(k + '#v2');
   }
 }
+/* Ferdige løyper for hele Sverige (data/, oppdateres ukentlig på GitHub). Overpass brukes bare hvis de mangler. */
+let ST = null; // null = ikke prøvd, false = mangler, ellers indeksen
+const stT = new Map(); // rute -> løfte
+async function stIndex() {
+  if (ST) return ST;
+  try { const r = await fetch('data/index.json'); if (!r.ok) throw 0; const j = await r.json(); j.set = new Set(j.ruter); ST = j; } catch { ST = false; }
+  return ST;
+}
+function stIngest(j) {
+  for (const [id, name, ref, sn, op, desc, web, d] of j.t) {
+    if (trailF.has('w' + id)) continue;
+    const c = [[d[0] / 1e5, d[1] / 1e5]]; let x = d[0], y = d[1];
+    for (let i = 2; i < d.length; i += 2) { x += d[i]; y += d[i + 1]; c.push([x / 1e5, y / 1e5]); }
+    trailF.set('w' + id, { type: 'Feature', properties: { osm: 'way/' + id, name, ref, sn, op, desc, web }, geometry: { type: 'LineString', coordinates: c } });
+  }
+  for (const [osm, kind, name, op, desc, web, ele, beds, lon, lat] of j.p)
+    poiF.set(osm, { type: 'Feature', properties: { osm, kind, name, op, desc, web, ele, beds }, geometry: { type: 'Point', coordinates: [lon, lat] } });
+}
+function stKeys(w, s, e, n) {
+  const out = [], x1 = Math.floor(lon2x(e, ST.z)), y1 = Math.floor(lat2y(s, ST.z));
+  for (let x = Math.floor(lon2x(w, ST.z)); x <= x1; x++) for (let y = Math.floor(lat2y(n, ST.z)); y <= y1; y++) if (ST.set.has(x + '-' + y)) out.push(x + '-' + y);
+  return out;
+}
+const stLoad = k => {
+  if (!stT.has(k)) stT.set(k, fetch('data/' + k + '.json').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then(j => { stIngest(j); flushTrails(); })
+    .catch(e => { stT.delete(k); throw e; }));
+  return stT.get(k);
+};
 let pumping = false, retryT = 0;
 async function pump() {
   if (pumping) return;
   pumping = true;
+  if (await stIndex()) {
+    let bad = false;
+    try {
+      const b = map.getBounds(), keys = stKeys(b.getWest(), b.getSouth(), b.getEast(), b.getNorth()).filter(k => !stT.has(k));
+      if (keys.length) {
+        active = keys.length; status();
+        const r = await Promise.allSettled(keys.map(stLoad));
+        const f = r.find(x => x.status === 'rejected'); bad = !!f; lastErr = f ? f.reason.message : '';
+      }
+    } finally { pumping = false; active = 0; status(); clearTimeout(retryT); if (bad) retryT = setTimeout(want, 15000); }
+    return;
+  }
   try {
     for (;;) {
       if (map.getZoom() < MINZ) break;
@@ -781,7 +821,7 @@ function want() {
   clearTimeout(wantT);
   wantT = setTimeout(() => {
     if (!mapReady) return;
-    if (map.getZoom() >= MINZ && ($('#l-trails').checked || $('#l-pois').checked)) pump();
+    if (map.getZoom() >= (ST === false ? MINZ : STMIN) && ($('#l-trails').checked || $('#l-pois').checked)) pump();
     status();
   }, 200);
 }
@@ -793,11 +833,13 @@ function status() {
   const parts = [];
   const now = Date.now();
   const recentFail = [...failT.values()].some(t => now - t < 30000);
-  if (map.getZoom() < MINZ && ($('#l-trails').checked || $('#l-pois').checked)) parts.push('Zoom inn (10+) for klikkbare løyper');
+  const minz = ST === false ? MINZ : STMIN;
+  if (map.getZoom() < minz && ($('#l-trails').checked || $('#l-pois').checked)) parts.push(`Zoom inn (${minz}+) for klikkbare løyper`);
   else if (active) parts.push('Laster løyper …');
+  else if (ST) { if (lastErr) parts.push('Får ikke hentet løyper – prøver igjen om litt'); else parts.push('Løyper oppdatert ' + ST.dato.split('-').reverse().join('.')); }
   else if (navigator.onLine === false && viewTiles().some(k => !doneT.has(k))) parts.push('Offline – ingen lagrede løyper her');
   else if (recentFail) parts.push(viewTiles().every(k => doneT.has(k) || staleT.t.has(k)) ? `${trailF.size} løypesegmenter (lagret) – oppdateres når serveren svarer` : `Løypeserveren er opptatt (${lastErr}) – prøver igjen om litt`);
-  else if (map.getZoom() >= MINZ && ($('#l-trails').checked || $('#l-pois').checked)) parts.push(`${trailF.size} løypesegmenter, ${poiF.size} steder lastet`);
+  else if (map.getZoom() >= minz && ($('#l-trails').checked || $('#l-pois').checked)) parts.push(`${trailF.size} løypesegmenter, ${poiF.size} steder lastet`);
   if (lastFix) parts.push(`${Math.round((lastFix.speed || 0) * 3.6)} km/t`);
   if (recording) parts.push('● ' + fmtKm(trackLen()));
   if (extra) parts.push(extra);
@@ -1159,7 +1201,7 @@ $('#t-off').onclick = async () => {
 $('#t-clr-cache').onclick = async () => {
   if (!confirm('Tømme alle lagrede kartfliser og løypedata?')) return;
   await caches.delete(TILE_CACHE); await cacheClear();
-  doneT.clear(); seenT.clear(); failT.clear(); for (const w of ['t', 'p']) { KIND[w].done.clear(); staleT[w].clear(); }
+  doneT.clear(); seenT.clear(); failT.clear(); stT.clear(); for (const w of ['t', 'p']) { KIND[w].done.clear(); staleT[w].clear(); }
   trailF.clear(); poiF.clear(); flushTrails(); want();
   $('#off-info').textContent = 'Offline-lager tømt.';
 };
@@ -1314,7 +1356,12 @@ async function findRoute() {
   const span = Math.max(lat1 - lat0, (lon1 - lon0) * 0.45), mg = Math.max(0.15, span * 0.3);
   const bb = [lat0 - mg, lon0 - mg * 2, lat1 + mg, lon1 + mg * 2];
   if ((bb[2] - bb[0]) * (bb[3] - bb[1]) > 14) return outMsg('Ruta er for lang for én beregning. Del den i etapper (velg et mellompunkt).', true);
-  outMsg('Laster løyper i området … (kan ta opptil et minutt)');
+  outMsg('Laster løyper i området …');
+  const feats = [];
+  if (await stIndex()) {
+    try { await Promise.all(stKeys(bb[1], bb[0], bb[3], bb[2]).map(stLoad)); } catch (e) { return outMsg('Kunne ikke hente løyper (' + e.message + '). Prøv igjen om litt.', true); }
+    for (const x of trailF.values()) if (x.geometry.coordinates.some(c => c[0] >= bb[1] && c[0] <= bb[3] && c[1] >= bb[0] && c[1] <= bb[2])) feats.push(x);
+  } else {
   const key = 'r2:' + bb.map(v => v.toFixed(2)).join(',');
   let data = await cacheGet(key);
   if (!data || Date.now() - data.t > TTL) {
@@ -1327,13 +1374,13 @@ async function findRoute() {
       if (!data) return outMsg('Kunne ikke hente løyper (' + ((e && e.message) || 'feil') + '). Prøv igjen om litt.', true);
     }
   }
-  const feats = [];
   for (const el of data.d.elements || []) {
     if (el.type !== 'way' || !el.geometry || el.geometry.length < 2) continue;
     const tg = el.tags || {};
     feats.push({ properties: { sn: tg.snowmobile || 'designated', name: tg.name || '', ref: tg.ref || '' }, geometry: { coordinates: el.geometry.map(g => [g.lon, g.lat]) } });
   }
   ingest(data.d); flushTrails();
+  }
   if (!feats.length) return outMsg('Fant ingen skuterløyper i dette området.', true);
   const g = buildGraph(feats, $('#r-pref').checked), cc = components(g);
   const a = nearestNode(g, cc, f, 30), z = nearestNode(g, cc, t, 30);
