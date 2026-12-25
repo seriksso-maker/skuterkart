@@ -739,7 +739,7 @@ async function fetchArea(w, keys) {
     if (KIND.t.done.has(k) && KIND.p.done.has(k)) cacheDel(k + '#v2');
   }
 }
-let pumping = false;
+let pumping = false, retryT = 0;
 async function pump() {
   if (pumping) return;
   pumping = true;
@@ -761,7 +761,11 @@ async function pump() {
       catch (e) { lastErr = (e && e.message) || 'ukjent feil'; for (const k of keys) failT.set(w + k, Date.now()); }
       active = 0; flushTrails();
     }
-  } finally { pumping = false; active = 0; status(); }
+  } finally {
+    pumping = false; active = 0; status();
+    clearTimeout(retryT);
+    if ([...failT.values()].some(t => Date.now() - t < 30000)) retryT = setTimeout(want, 31000); // prøv igjen av seg selv
+  }
 }
 function viewTiles() {
   const b = map.getBounds(), out = [];
@@ -792,7 +796,7 @@ function status() {
   if (map.getZoom() < MINZ && ($('#l-trails').checked || $('#l-pois').checked)) parts.push('Zoom inn (10+) for klikkbare løyper');
   else if (active) parts.push('Laster løyper …');
   else if (navigator.onLine === false && viewTiles().some(k => !doneT.has(k))) parts.push('Offline – ingen lagrede løyper her');
-  else if (recentFail) parts.push(`Kunne ikke hente løyper (${lastErr}) – prøver igjen ved neste flytting`);
+  else if (recentFail) parts.push(viewTiles().every(k => doneT.has(k) || staleT.t.has(k)) ? `${trailF.size} løypesegmenter (lagret) – oppdateres når serveren svarer` : `Løypeserveren er opptatt (${lastErr}) – prøver igjen om litt`);
   else if (map.getZoom() >= MINZ && ($('#l-trails').checked || $('#l-pois').checked)) parts.push(`${trailF.size} løypesegmenter, ${poiF.size} steder lastet`);
   if (lastFix) parts.push(`${Math.round((lastFix.speed || 0) * 3.6)} km/t`);
   if (recording) parts.push('● ' + fmtKm(trackLen()));
