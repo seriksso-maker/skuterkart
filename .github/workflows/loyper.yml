@@ -1,0 +1,43 @@
+name: Oppdater skuterløyper
+on:
+  schedule:
+    - cron: '17 3 * * 1'   # hver mandag
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tools/loyper.py', '.github/workflows/loyper.yml']
+permissions:
+  contents: write
+  pages: write
+concurrency: loyper
+jobs:
+  oppdater:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verktøy
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+          python3 -m venv /tmp/v && /tmp/v/bin/pip install -q osmium
+      - name: Hent Sverige fra Geofabrik
+        run: curl -fsSL --retry 5 --retry-delay 30 -o /tmp/se.osm.pbf https://download.geofabrik.de/europe/sweden-latest.osm.pbf
+      - name: Filtrer
+        run: >
+          osmium tags-filter -o /tmp/f.osm.pbf /tmp/se.osm.pbf
+          w/snowmobile=yes,designated,permissive w/piste:type=snowmobile r/route=snowmobile
+          nwr/tourism=wilderness_hut,alpine_hut nwr/amenity=shelter,fuel
+      - name: Lag kartdata
+        run: /tmp/v/bin/python tools/loyper.py /tmp/f.osm.pbf data
+      - name: Lagre
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A data
+          git diff --cached --quiet && exit 0
+          git commit -qm "Oppdaterte skuterløyper fra OpenStreetMap"
+          git pull -q --rebase origin main
+          git push
+          gh api -X POST "repos/${{ github.repository }}/pages/builds" || true
