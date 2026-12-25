@@ -10,7 +10,11 @@
 <title>The Skoters sitt ledkart</title>
 <meta name="theme-color" content="#0f1720">
 <link rel="manifest" href="manifest.json">
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<link rel="preconnect" href="https://unpkg.com" crossorigin>
+<link rel="preconnect" href="https://overl.skoterleder.org">
+<link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin>
+<link rel="preconnect" href="https://overpass-api.de" crossorigin>
+<link rel="stylesheet" crossorigin="anonymous" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
 <style>
 :root{--bg:#0f1720;--card:#16212d;--line:#243446;--fg:#e8eef5;--mut:#8ea2b7;--acc:#ff6b00;--ok:#2ecc71;--bad:#ff4d4d}
 *{box-sizing:border-box}
@@ -277,8 +281,8 @@ html,body{height:100dvh;overflow:hidden;overscroll-behavior:none;-webkit-text-si
 </dialog>
 <input type="file" id="gpxfile" accept=".gpx,application/gpx+xml,text/xml" hidden>
 
-<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-<script src="https://unpkg.com/maplibre-contour@0.1.0/dist/index.min.js"></script>
+<script crossorigin="anonymous" src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script crossorigin="anonymous" src="https://unpkg.com/maplibre-contour@0.1.0/dist/index.min.js"></script>
 <script>
 'use strict';
 
@@ -396,7 +400,9 @@ function mkStyle() {
 }
 
 const saved = LS.get('sk_view2', { c: [13.0, 61.1], z: 8 });
+const PR = Math.min(window.devicePixelRatio || 1, 2), PR3 = Math.min(PR, 1.5);
 const map = new maplibregl.Map({
+  pixelRatio: PR, renderWorldCopies: false,
   container: 'map', style: mkStyle(), center: saved.c, zoom: saved.z,
   hash: true, maxPitch: 75, dragRotate: false, attributionControl: { compact: true, customAttribution: SKL_ATTR + ', <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> © OpenMapTiles' }
 });
@@ -408,42 +414,72 @@ map.on('moveend', () => LS.set('sk_view2', { c: map.getCenter().toArray(), z: ma
 /* ---------- Skoterleder.org-fliser som bildelag (serveren har ikke CORS) ---------- */
 const domBox = h('div', { style: 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;overflow:hidden' });
 map.getCanvasContainer().append(domBox);
-const domTiles = new Map();
-function domUpdate() {
-  domBox.style.display = map.getPitch() > 1 ? 'none' : '';
-  const keep = new Set(), m = map.getZoom(), bnd = map.getBounds();
-  for (const [k, o] of Object.entries(DOMOV)) {
-    if (!ovOn[k]) continue;
-    const Z = Math.max(0, Math.min(o.max, Math.round(m + 1))), n = 2 ** Z;
-    const x0 = Math.floor(lon2x(bnd.getWest(), Z)), x1 = Math.floor(lon2x(bnd.getEast(), Z));
-    const y0 = Math.max(0, Math.floor(lat2y(bnd.getNorth(), Z))), y1 = Math.min(n - 1, Math.floor(lat2y(bnd.getSouth(), Z)));
-    if ((x1 - x0 + 1) * (y1 - y0 + 1) > 150) continue;
-    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
-      const xx = ((x % n) + n) % n, id = k + '/' + Z + '/' + x + '/' + y;
-      keep.add(id);
-      let e = domTiles.get(id);
-      if (!e) {
-        const img = h('img', { alt: '', draggable: 'false' });
-        img.style.cssText = 'position:absolute;left:0;top:0;max-width:none;user-select:none';
-        img.onerror = () => { img.remove(); e.dead = true; };
-        img.src = o.tiles[0].replace('{z}', Z).replace('{x}', xx).replace('{y}', y);
-        domBox.append(img);
-        e = { img, dead: false }; domTiles.set(id, e);
-      }
-      if (e.dead) continue;
-      const p0 = map.project([x2lon(x, Z), y2lat(y, Z)]), p1 = map.project([x2lon(x + 1, Z), y2lat(y + 1, Z)]);
-      const st = e.img.style;
-      st.transform = `translate(${p0.x}px,${p0.y}px)`;
-      st.width = (p1.x - p0.x + 0.7) + 'px'; st.height = (p1.y - p0.y + 0.7) + 'px';
-    }
+/* Flisene ligger fast i en gruppe per zoomnivå; under bevegelse flyttes bare gruppen (én transform) */
+const domGrp = new Map();
+let domT = 0;
+function domPlace() {
+  const flat = map.getPitch() <= 1;
+  domBox.style.display = flat ? '' : 'none';
+  if (!flat) return false;
+  for (const g of domGrp.values()) {
+    const p = map.project([x2lon(g.x, g.Z), y2lat(g.y, g.Z)]);
+    g.box.style.transform = `translate3d(${p.x}px,${p.y}px,0) scale(${2 ** (map.getZoom() + 1 - g.Z)})`;
   }
-  for (const [id, e] of domTiles) if (!keep.has(id)) { e.img.remove(); domTiles.delete(id); }
+  return true;
 }
-['load', 'move', 'moveend', 'resize'].forEach(ev => map.on(ev, domUpdate));
+function domClean(k) {
+  const cur = [...domGrp.values()].find(g => g.k === k && g.cur);
+  if (cur && cur.wait > 0) return;
+  for (const [id, g] of domGrp) if (g.k === k && !g.cur) { g.box.remove(); domGrp.delete(id); }
+}
+function domUpdate() {
+  clearTimeout(domT); domT = 0;
+  if (map.getPitch() > 1) { domPlace(); return; }
+  const m = map.getZoom(), bnd = map.getBounds();
+  for (const [k, o] of Object.entries(DOMOV)) {
+    const Z = Math.max(0, Math.min(o.max, Math.round(m + 1))), n = 2 ** Z;
+    const x0 = Math.max(0, Math.floor(lon2x(bnd.getWest(), Z))), x1 = Math.min(n - 1, Math.floor(lon2x(bnd.getEast(), Z)));
+    const y0 = Math.max(0, Math.floor(lat2y(bnd.getNorth(), Z))), y1 = Math.min(n - 1, Math.floor(lat2y(bnd.getSouth(), Z)));
+    if (!ovOn[k] || (x1 - x0 + 1) * (y1 - y0 + 1) > 150) {
+      for (const [id, g] of domGrp) if (g.k === k) { g.box.remove(); domGrp.delete(id); }
+      continue;
+    }
+    const gid = k + '/' + Z;
+    for (const g of domGrp.values()) if (g.k === k) g.cur = false;
+    let g = domGrp.get(gid);
+    if (!g) {
+      g = { k, Z, x: x0, y: y0, tiles: new Map(), wait: 0, box: h('div', { style: 'position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0;z-index:' + (k === 'skl' ? 1 : 2) }) };
+      domBox.append(g.box); domGrp.set(gid, g);
+    }
+    g.cur = true;
+    const grp = g, keep = new Set();
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+      const id = x + '/' + y; keep.add(id);
+      if (g.tiles.has(id)) continue;
+      const img = h('img', { alt: '', draggable: 'false', decoding: 'async' });
+      img.style.cssText = `position:absolute;left:${(x - g.x) * 256}px;top:${(y - g.y) * 256}px;width:256.5px;height:256.5px;max-width:none;user-select:none`;
+      const t = { img, open: true };
+      t.done = bad => { if (!t.open) return; t.open = false; grp.wait--; if (bad) img.remove(); domClean(k); };
+      img.onload = () => t.done(false); img.onerror = () => t.done(true);
+      g.wait++; g.tiles.set(id, t);
+      img.src = o.tiles[0].replace('{z}', Z).replace('{x}', x).replace('{y}', y);
+      g.box.append(img);
+    }
+    for (const [id, t] of g.tiles) if (!keep.has(id)) { t.img.onload = t.img.onerror = null; if (t.open) { t.open = false; g.wait--; } t.img.remove(); g.tiles.delete(id); }
+    domClean(k);
+  }
+  domPlace();
+}
+map.on('move', () => { if (domPlace() && !domT) domT = setTimeout(domUpdate, 180); });
+['load', 'moveend', 'resize', 'idle'].forEach(ev => map.on(ev, domUpdate));
+map.on('terrain', () => requestAnimationFrame(() => { domUpdate(); syncN(); }));
 const map2 = new maplibregl.Map({
+  pixelRatio: PR, fadeDuration: 0, renderWorldCopies: false,
   container: 'map2', style: { version: 8, glyphs: 'https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf', sources: {}, layers: [] },
   center: saved.c, zoom: saved.z, interactive: false, attributionControl: false, maxPitch: 75
 });
+let map2Ready = false;
+map2.once('style.load', () => { map2Ready = true; });
 const syncN = () => map2.jumpTo({ center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() });
 ['move', 'resize'].forEach(ev => map.on(ev, () => { if (ev === 'resize') map2.resize(); syncN(); }));
 /* Stedsnavn ligger i et eget gjennomsiktig kart over løypelaget, så de alltid er øverst */
@@ -475,7 +511,7 @@ function initNames() {
     paint: { 'text-color': '#0d47a1', ...PH } });
   applyLayerVis();
   };
-  map2.isStyleLoaded() ? go() : map2.once('load', go);
+  map2Ready ? go() : map2.once('style.load', go);
 }
 
 /* ---------- state ---------- */
@@ -493,10 +529,10 @@ const KINDS = {
 const MARK_TYPES = ['warn', 'fuel', 'shelter', 'hut', 'parking', 'cafe', 'camp', 'note'];
 
 /* ---------- kartlag ---------- */
-map.on('load', () => {
-  mapReady = true;
+map.once('style.load', () => { // ikke vent på bakgrunnsflisene
+  mapReady = true; domUpdate();
   if (window.__splashReady) window.__splashReady();
-  for (const id of ['trails', 'pois', 'track', 'measure', 'acc', 'gpx', 'route', 'ban', 'banl', 'snow']) map.addSource(id, { type: 'geojson', data: empty() });
+  for (const id of ['trails', 'pois', 'track', 'measure', 'acc', 'gpx', 'route', 'ban', 'banl', 'snow']) map.addSource(id, { type: 'geojson', data: empty(), maxzoom: 14, tolerance: .5, buffer: 64 });
 
   map.addLayer({ id: 'gpx-line', type: 'line', source: 'gpx', filter: ['==', '$type', 'LineString'], layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#2d8cff', 'line-width': 3, 'line-opacity': .85 } });
   map.addLayer({ id: 'gpx-pt', type: 'circle', source: 'gpx', filter: ['==', '$type', 'Point'], paint: { 'circle-radius': 5, 'circle-color': '#2d8cff', 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
@@ -547,12 +583,22 @@ const EXTRA_URLS = {
   smhiSt: 'https://opendata-download-metobs.smhi.se/api/version/1.0/parameter/8.json',
   smhiVal: 'https://opendata-download-metobs.smhi.se/api/version/1.0/parameter/8/station-set/all/period/latest-hour/data.json'
 };
+async function jcache(u, days, slim) { // store filer lagres på enheten
+  const c = await cacheGet('x:' + u);
+  if (c && Date.now() - c.t < days * 864e5) return c.d;
+  try {
+    const r = await fetch(u); if (!r.ok) throw new Error('HTTP ' + r.status);
+    let d = await r.json(); if (d.error) throw new Error('feil fra server'); if (slim) d = slim(d);
+    cachePut('x:' + u, { t: Date.now(), d }); return d;
+  } catch (e) { if (c) return c.d; throw e; }
+}
+const slimGeo = d => ({ type: 'FeatureCollection', features: (d.features || []).map(f => ({ type: 'Feature', properties: {}, geometry: f.geometry })) });
 async function loadExtra() {
   if (!mapReady) return;
   if ($('#l-ban').checked && !EXTRA.ban) {
     EXTRA.ban = true;
     try {
-      const [a, b, c] = await Promise.allSettled([EXTRA_URLS.ban, EXTRA_URLS.banl, EXTRA_URLS.lulea].map(u => fetch(u).then(r => r.json())));
+      const [a, b, c] = await Promise.allSettled([EXTRA_URLS.ban, EXTRA_URLS.banl, EXTRA_URLS.lulea].map(u => jcache(u, 14, slimGeo)));
       const feats = [];
       if (a.status === 'fulfilled') feats.push(...a.value.features);
       if (c.status === 'fulfilled') feats.push(...c.value.features);
@@ -564,7 +610,7 @@ async function loadExtra() {
   if ($('#l-snow').checked && !EXTRA.snow) {
     EXTRA.snow = true;
     try {
-      const [st, val] = await Promise.all([fetch(EXTRA_URLS.smhiSt).then(r => r.json()), fetch(EXTRA_URLS.smhiVal).then(r => r.json())]);
+      const [st, val] = await Promise.all([jcache(EXTRA_URLS.smhiSt, 14, d => ({ station: d.station.map(x => ({ key: x.key, name: x.name, latitude: x.latitude, longitude: x.longitude })) })), fetch(EXTRA_URLS.smhiVal).then(r => r.json())]);
       const pos = new Map(st.station.map(x => [x.key, x]));
       const feats = [];
       for (const v of val.station || []) {
@@ -591,41 +637,49 @@ function flushTrails() {
 /* ---------- Overpass: løyper og steder, flisevis med cache ---------- */
 const OVP = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
 const TZ = 10, TTL = 7 * 864e5, MINZ = 10;
-const doneT = new Set(), busyT = new Set(), failT = new Map();
-let queue = [], active = 0;
+const doneT = new Set(), failT = new Map();
+let active = 0;
 
+let dbP = null;
 function idb() {
-  return new Promise((res, rej) => {
+  return dbP || (dbP = new Promise((res, rej) => {
     const r = indexedDB.open('skuterkart3', 1);
     r.onupgradeneeded = () => r.result.createObjectStore('ovp');
     r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
+    r.onerror = () => { dbP = null; rej(r.error); };
+  }));
 }
 async function cacheGet(k) { try { const d = await idb(); return await new Promise(r => { const q = d.transaction('ovp').objectStore('ovp').get(k); q.onsuccess = () => r(q.result); q.onerror = () => r(null); }); } catch { return null; } }
 async function cachePut(k, v) { try { const d = await idb(); d.transaction('ovp', 'readwrite').objectStore('ovp').put(v, k); } catch {} }
+async function cacheDel(k) { try { const d = await idb(); d.transaction('ovp', 'readwrite').objectStore('ovp').delete(k); } catch {} }
 async function cacheClear() { try { const d = await idb(); d.transaction('ovp', 'readwrite').objectStore('ovp').clear(); } catch {} }
 
-function tq(x, y) {
-  const s = y2lat(y + 1, TZ), n = y2lat(y, TZ), w = x2lon(x, TZ), e = x2lon(x + 1, TZ);
-  const bb = `${s.toFixed(4)},${w.toFixed(4)},${n.toFixed(4)},${e.toFixed(4)}`;
-  return `[out:json][timeout:90];(way["snowmobile"~"^(yes|designated|permissive)$"](${bb});way["piste:type"="snowmobile"](${bb});(rel["route"="snowmobile"](${bb});way(r);););out tags geom;` +
-         `(nwr["tourism"~"^(wilderness_hut|alpine_hut)$"](${bb});nwr["amenity"="shelter"](${bb});nwr["amenity"="fuel"](${bb}););out tags center;`;
+const QTRAIL = bb => `rel["route"="snowmobile"](${bb})->.r;(way["snowmobile"~"^(yes|designated|permissive)$"](${bb});way["piste:type"="snowmobile"](${bb});way(r.r)(${bb}););out tags geom;`;
+const QPOI = bb => `(nwr["tourism"~"^(wilderness_hut|alpine_hut)$"](${bb});nwr["amenity"="shelter"](${bb});nwr["amenity"="fuel"](${bb}););out tags center;`;
+async function ovp1(u, q, ctl) {
+  const r = await fetch(u, { method: 'POST', body: 'data=' + encodeURIComponent(q), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal: ctl.signal });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  if (j.remark && /error|timed out|out of memory|too busy/i.test(j.remark)) throw new Error(String(j.remark).slice(0, 70));
+  if (!Array.isArray(j.elements)) throw new Error('ugyldig svar');
+  return j;
 }
-async function ovp(q, ms = 100000) {
-  let err;
-  for (const u of OVP) {
-    const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
-    try {
-      const r = await fetch(u, { method: 'POST', body: 'data=' + encodeURIComponent(q), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal: ctl.signal });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const j = await r.json();
-      if (j.remark && /error|timed out|out of memory|too busy/i.test(j.remark)) throw new Error(String(j.remark).slice(0, 70));
-      if (!Array.isArray(j.elements)) throw new Error('ugyldig svar');
-      return j;
-    } catch (e) { err = e; } finally { clearTimeout(t); }
-  }
-  throw err;
+/* Svarer ikke første server innen 6 s (eller feiler), startes neste ved siden av. Raskeste svar vinner. */
+let ovpBest = 0;
+function ovp(q, ms = 60000) {
+  return new Promise((res, rej) => {
+    const ctls = []; let i = 0, open = 0, over = false, timer = 0;
+    const end = (f, v) => { if (over) return; over = true; clearTimeout(timer); clearTimeout(cap); ctls.forEach(c => c.abort()); f(v); };
+    const cap = setTimeout(() => end(rej, new Error('tidsavbrudd')), ms);
+    const next = () => {
+      clearTimeout(timer);
+      if (over || i >= OVP.length) return;
+      const n = (ovpBest + i++) % OVP.length, ctl = new AbortController(); ctls.push(ctl); open++;
+      ovp1(OVP[n], q, ctl).then(j => { if (!over) ovpBest = n; end(res, j); }, e => { open--; if (over) return; if (i < OVP.length) next(); else if (!open) end(rej, e); });
+      timer = setTimeout(next, 6000);
+    };
+    next();
+  });
 }
 function ingest(j) {
   for (const el of j.elements || []) {
@@ -644,28 +698,70 @@ function ingest(j) {
     }
   }
 }
-async function loadTile(k) {
-  const [x, y] = k.split('/').map(Number);
-  const ck = k + '#v2', c = await cacheGet(ck);
-  if (c && Date.now() - c.t < TTL) { ingest(c.d); return true; }
-  try {
-    const d = await ovp(tq(x, y));
-    ingest(d); cachePut(ck, { t: Date.now(), d });
-    return true;
-  } catch (e) {
-    if (c) { ingest(c.d); return true; }
-    failT.set(k, Date.now());
-    lastErr = (e && e.message) || 'ukjent feil';
-    return false;
+const rnd5 = v => Math.round(v * 1e5) / 1e5;
+function tilesOf(el) { // hvilke fliser et element hører til
+  let w, s, e, n;
+  if (el.geometry) { w = s = Infinity; e = n = -Infinity; for (const g of el.geometry) { if (g.lon < w) w = g.lon; if (g.lon > e) e = g.lon; if (g.lat < s) s = g.lat; if (g.lat > n) n = g.lat; } }
+  else { const c = el.center || el; w = e = c.lon; s = n = c.lat; }
+  return [Math.floor(lon2x(w, TZ)), Math.floor(lat2y(n, TZ)), Math.floor(lon2x(e, TZ)), Math.floor(lat2y(s, TZ))];
+}
+/* Lagret data vises straks. Det som mangler hentes samlet i ett kall: løyper først, så steder. */
+const KIND = { t: { done: new Set(), q: QTRAIL }, p: { done: new Set(), q: QPOI } };
+const seenT = new Set(), staleT = { t: new Set(), p: new Set() };
+async function fromCache(k) {
+  if (seenT.has(k)) return;
+  seenT.add(k);
+  const [t, p] = await Promise.all([cacheGet(k + '#3t'), cacheGet(k + '#3p')]);
+  const old = t && p ? null : await cacheGet(k + '#v2');
+  for (const [w, c] of [['t', t], ['p', p]]) {
+    if (c) { ingest(c.d); if (Date.now() - c.t < TTL) { KIND[w].done.add(k); if (w === 't') doneT.add(k); } else staleT[w].add(k); }
+    else if (old) staleT[w].add(k);
+  }
+  if (old) ingest(old.d);
+  if (t || p || old) flushTrails();
+}
+async function fetchArea(w, keys) {
+  const xy = keys.map(k => k.split('/').map(Number)), xs = xy.map(a => a[0]), ys = xy.map(a => a[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const bb = [y2lat(y1 + 1, TZ), x2lon(x0, TZ), y2lat(y0, TZ), x2lon(x1 + 1, TZ)].map(v => v.toFixed(4)).join(',');
+  const d = await ovp(`[out:json][timeout:50];` + KIND[w].q(bb));
+  const per = new Map();
+  for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) per.set(x + '/' + y, []);
+  for (const el of d.elements) {
+    if (el.geometry) for (const g of el.geometry) { g.lat = rnd5(g.lat); g.lon = rnd5(g.lon); }
+    const [a, b, c, e] = tilesOf(el);
+    for (let x = Math.max(a, x0); x <= Math.min(c, x1); x++) for (let y = Math.max(b, y0); y <= Math.min(e, y1); y++) per.get(x + '/' + y).push(el);
+  }
+  ingest(d);
+  for (const [k, els] of per) {
+    await cachePut(k + '#3' + w, { t: Date.now(), d: { elements: els } });
+    KIND[w].done.add(k); staleT[w].delete(k); seenT.add(k); if (w === 't') doneT.add(k);
+    if (KIND.t.done.has(k) && KIND.p.done.has(k)) cacheDel(k + '#v2');
   }
 }
-function pump() {
-  while (active < 3 && queue.length) {
-    const k = queue.shift();
-    busyT.add(k); active++;
-    loadTile(k).then(ok => { if (ok) doneT.add(k); }).finally(() => { busyT.delete(k); active--; flushTrails(); status(); pump(); });
-  }
-  status();
+let pumping = false;
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  try {
+    for (;;) {
+      if (map.getZoom() < MINZ) break;
+      const vis = viewTiles();
+      await Promise.all(vis.map(fromCache));
+      const now = Date.now();
+      let w = null, keys = [];
+      for (const c of ['t', 'p']) {
+        if (!$(c === 't' ? '#l-trails' : '#l-pois').checked) continue;
+        const miss = vis.filter(k => !KIND[c].done.has(k) && !(now - (failT.get(c + k) || 0) < 30000));
+        if (miss.length) { w = c; const fresh = miss.filter(k => !staleT[c].has(k)); keys = (fresh.length ? fresh : miss).slice(0, 16); break; }
+      }
+      if (!w) break;
+      active = keys.length; status();
+      try { await fetchArea(w, keys); for (const k of keys) failT.delete(w + k); }
+      catch (e) { lastErr = (e && e.message) || 'ukjent feil'; for (const k of keys) failT.set(w + k, Date.now()); }
+      active = 0; flushTrails();
+    }
+  } finally { pumping = false; active = 0; status(); }
 }
 function viewTiles() {
   const b = map.getBounds(), out = [];
@@ -676,13 +772,14 @@ function viewTiles() {
   out.sort((a, b) => a[2] - b[2]);
   return out.filter(t => !(map.getPitch() > 1) || t[2] <= 2.5).map(t => t[0] + '/' + t[1]);
 }
+let wantT = 0;
 function want() {
-  if (!mapReady) return;
-  if (!$('#l-trails').checked && !$('#l-pois').checked) { queue = []; return status(); }
-  if (map.getZoom() < MINZ) { queue = []; return status(); }
-  const now = Date.now();
-  queue = viewTiles().filter(k => !doneT.has(k) && !busyT.has(k) && !(failT.has(k) && now - failT.get(k) < 30000)).slice(0, 20);
-  pump();
+  clearTimeout(wantT);
+  wantT = setTimeout(() => {
+    if (!mapReady) return;
+    if (map.getZoom() >= MINZ && ($('#l-trails').checked || $('#l-pois').checked)) pump();
+    status();
+  }, 200);
 }
 map.on('moveend', want);
 
@@ -693,7 +790,7 @@ function status() {
   const now = Date.now();
   const recentFail = [...failT.values()].some(t => now - t < 30000);
   if (map.getZoom() < MINZ && ($('#l-trails').checked || $('#l-pois').checked)) parts.push('Zoom inn (10+) for klikkbare løyper');
-  else if (active || queue.length) parts.push(`Laster løyper … (${active + queue.length})`);
+  else if (active) parts.push('Laster løyper …');
   else if (navigator.onLine === false && viewTiles().some(k => !doneT.has(k))) parts.push('Offline – ingen lagrede løyper her');
   else if (recentFail) parts.push(`Kunne ikke hente løyper (${lastErr}) – prøver igjen ved neste flytting`);
   else if (map.getZoom() >= MINZ && ($('#l-trails').checked || $('#l-pois').checked)) parts.push(`${trailF.size} løypesegmenter, ${poiF.size} steder lastet`);
@@ -756,9 +853,14 @@ map.on('click', e => {
   const f = map.queryRenderedFeatures([[e.point.x - pad, e.point.y - pad], [e.point.x + pad, e.point.y + pad]], { layers });
   popupAt(e.lngLat, f[0]);
 });
-map.on('mousemove', e => {
-  const f = map.queryRenderedFeatures([[e.point.x - 5, e.point.y - 5], [e.point.x + 5, e.point.y + 5]], { layers: ['poi-c', 'trail-line'].filter(l => map.getLayer(l)) });
-  map.getCanvas().style.cursor = measuring ? 'crosshair' : f.length ? 'pointer' : '';
+let mmT = 0;
+if (matchMedia('(hover:hover)').matches) map.on('mousemove', e => {
+  if (mmT || map.isMoving()) return;
+  mmT = setTimeout(() => {
+    mmT = 0;
+    const f = map.queryRenderedFeatures([[e.point.x - 5, e.point.y - 5], [e.point.x + 5, e.point.y + 5]], { layers: ['poi-c', 'trail-line'].filter(l => map.getLayer(l)) });
+    map.getCanvas().style.cursor = measuring ? 'crosshair' : f.length ? 'pointer' : '';
+  }, 80);
 });
 
 /* ---------- 3D-terreng ---------- */
@@ -786,9 +888,9 @@ function set3d(on) {
   on3d = on;
   $('#b-3d').classList.toggle('on', on);
   $('#b-3x').style.display = $('#b-3n').style.display = on ? '' : 'none';
-  trailStyle3d(on); ov3d();
+  trailStyle3d(on); ov3d(); map.setPixelRatio(on ? PR3 : PR);
   if (on) {
-    if (!map.getSource('dem3d')) map.addSource('dem3d', { type: 'raster-dem', tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'], encoding: 'terrarium', tileSize: 256, maxzoom: 13 });
+    if (!map.getSource('dem3d')) map.addSource('dem3d', { type: 'raster-dem', tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'], encoding: 'terrarium', tileSize: 512, maxzoom: 13 });
     if (!map.getLayer('hs3d')) map.addLayer({ id: 'hs3d', type: 'hillshade', source: 'dem3d', paint: { 'hillshade-exaggeration': .55, 'hillshade-shadow-color': '#2b3a4a', 'hillshade-highlight-color': '#ffffff', 'hillshade-accent-color': '#5b6b7a', 'hillshade-illumination-direction': 315 } }, 'ban-fill');
     map.setLayoutProperty('hs3d', 'visibility', 'visible');
     map.setTerrain({ source: 'dem3d', exaggeration: exag });
@@ -1053,7 +1155,8 @@ $('#t-off').onclick = async () => {
 $('#t-clr-cache').onclick = async () => {
   if (!confirm('Tømme alle lagrede kartfliser og løypedata?')) return;
   await caches.delete(TILE_CACHE); await cacheClear();
-  doneT.clear(); trailF.clear(); poiF.clear(); flushTrails(); want();
+  doneT.clear(); seenT.clear(); failT.clear(); for (const w of ['t', 'p']) { KIND[w].done.clear(); staleT[w].clear(); }
+  trailF.clear(); poiF.clear(); flushTrails(); want();
   $('#off-info').textContent = 'Offline-lager tømt.';
 };
 
@@ -1213,7 +1316,7 @@ async function findRoute() {
   if (!data || Date.now() - data.t > TTL) {
     try {
       const b = bb.map(v => v.toFixed(4)).join(',');
-      const q = `[out:json][timeout:180];(way["snowmobile"~"^(yes|designated|permissive)$"](${b});way["piste:type"="snowmobile"](${b});(rel["route"="snowmobile"](${b});way(r);););out tags geom;`;
+      const q = '[out:json][timeout:170];' + QTRAIL(b);
       const d = await ovp(q, 170000);
       data = { t: Date.now(), d }; cachePut(key, data);
     } catch (e) {
