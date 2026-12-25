@@ -296,7 +296,7 @@ html,body{height:100dvh;overflow:hidden;overscroll-behavior:none;-webkit-text-si
     sn.append(f);
   }
   const hide = () => { if (gone) return; gone = true; sp.classList.add('out'); setTimeout(() => sp.remove(), 800); };
-  window.__splashReady = () => setTimeout(hide, Math.max(0, 8000 - (performance.now() - t0)));
+  window.__splashReady = () => setTimeout(hide, Math.max(0, 2000 - (performance.now() - t0)));
   sp.addEventListener('click', hide);
   setTimeout(hide, 12000);
 })();

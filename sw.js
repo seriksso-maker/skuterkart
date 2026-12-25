@@ -1,4 +1,4 @@
-const SHELL = 'sk-shell-v13';
+const SHELL = 'sk-shell-v14';
 const LIBS = 'sk-lib-v1';
 const TILES = 'sk-tiles-v1';
 const SHELL_FILES = ['./', './index.html', './manifest.json'];
